@@ -428,6 +428,7 @@ button { cursor: pointer; }
 .taste-nums { font: 500 13px/1.3 var(--font-ui); color: var(--ink-2); font-variant-numeric: tabular-nums; }
 
 /* коллекция: карточка-разделитель с язычком, как в картотечном ящике */
+.shelf + .shelf { margin-top: 10px; }
 .stashes { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 32px 12px; padding-top: 21px; }
 .stash {
   position: relative;
@@ -586,6 +587,15 @@ button { cursor: pointer; }
 .rcard-title { font: 700 clamp(25px, 6.4vw, 33px)/1.25 var(--font-read); letter-spacing: -0.012em; text-wrap: balance; overflow-wrap: anywhere; }
 .rcard-text { font: 400 clamp(18px, 4.7vw, 20px)/1.62 var(--font-read); white-space: pre-wrap; overflow-wrap: anywhere; }
 .rcard-text.solo { font-size: clamp(21px, 5.4vw, 25px); line-height: 1.5; }
+/* вывод: полоска, закрашенная маркером коллекции */
+.rcard-take {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  background: color-mix(in srgb, var(--mk, var(--mk-0)) 40%, var(--surface));
+  font: 500 16px/1.45 var(--font-ui);
+  overflow-wrap: anywhere;
+}
 .rcard-foot { display: flex; flex-direction: column; gap: 8px; padding-top: 16px; border-top: 1px solid var(--line); font: 500 13.5px/1.4 var(--font-ui); color: var(--ink-2); overflow-wrap: anywhere; }
 .rcard-foot a { color: var(--accent); }
 .rtags { display: flex; flex-wrap: wrap; gap: 4px 10px; color: var(--ink-3); }
@@ -593,9 +603,13 @@ button { cursor: pointer; }
 .rcard.tight { gap: 14px; padding: 22px 20px 18px; }
 .rcard.tight .rcard-title { font-size: clamp(21px, 5.4vw, 26px); line-height: 1.2; }
 .rcard.tight .rcard-text { font-size: clamp(16px, 4.2vw, 18px); line-height: 1.5; }
+.rcard.tight .rcard-take { padding: 10px 12px; font-size: 15px; line-height: 1.4; }
 .rcard.tight .rcard-foot { gap: 5px; padding-top: 12px; font-size: 12.5px; }
-.rcard.tighter .rcard-title { font-size: clamp(19px, 5vw, 23px); }
-.rcard.tighter .rcard-text { font-size: clamp(15px, 3.9vw, 16.5px); line-height: 1.45; }
+.rcard.tighter { gap: 10px; padding: 16px 18px 14px; }
+.rcard.tighter .rcard-title { font-size: clamp(19px, 5vw, 23px); line-height: 1.18; }
+.rcard.tighter .rcard-text { font-size: clamp(15px, 3.9vw, 16.5px); line-height: 1.42; }
+.rcard.tighter .rcard-take { padding: 8px 11px; font-size: 14px; line-height: 1.35; }
+.rcard.tighter .rcard-foot { gap: 3px; padding-top: 9px; }
 .rcard.tighter .rtags { display: none; }
 .rend { align-items: flex-start; }
 .rend h2 { font: 700 28px/1.22 var(--font-read); }
@@ -946,6 +960,7 @@ button { cursor: pointer; }
       id: id,
       title: str(raw.title, 200).trim(),
       text: str(raw.text, 6000).trim(),
+      take: str(raw.take, 400).trim(),   // вывод одной фразой
       source: str(raw.source, 200).trim(),
       url: /^https?:\/\/\S+$/i.test(url) ? url : '',
       stash: str(raw.stash, 64),
@@ -1036,7 +1051,7 @@ button { cursor: pointer; }
   const markerOf = (idea) => { const s = stashOf(idea); return s ? s.color : 0; };
   const ideasOf = (stashId) => derived().byStash.get(stashId) || [];
   const sortedStashes = () => Array.from(store.stashes.values()).sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
-  const wordsOf = (idea) => (idea.title + ' ' + idea.text).trim().split(/\s+/).length;
+  const wordsOf = (idea) => (idea.title + ' ' + idea.text + ' ' + idea.take).trim().split(/\s+/).length;
   function countDay(k) { const d = store.days.get(k); return d ? Object.keys(d.ids).length : 0; }
   function streakInfo() {
     let k = todayKey(), current = 0;
@@ -1401,12 +1416,25 @@ button { cursor: pointer; }
       title: str(p.title, 120).trim() || 'Подборка',
       note: str(p.note, 600).trim(),
       color: clampInt(p.color, 0, 7),
+      section: str(p.section, 60).trim(),
       ideas: p.ideas.filter((it) => isObj(it) && ID_RE.test(String(it.id))),
       removed: (Array.isArray(p.removed) ? p.removed : []).filter((id) => ID_RE.test(String(id))),   // снятые карточки
     }));
   }
   const availablePacks = () => packs.filter((p) => !store.stashes.has(p.id));
   const newPacks = () => availablePacks().filter((p) => !store.state.packsSeen.includes(p.id));
+  // Разделы библиотеки: порядок на экране. Раздел подборки записан в каталоге; build.py сверяет его с этим списком.
+  const SECTIONS = ['Психология и люди', 'Мышление и решения', 'Привычки и учёба', 'Тело и мозг', 'Карьера и деньги',
+    'Высказывания и пословицы', 'Философия и книги', 'История и биографии', 'Наука и космос'];
+  function bySection(list) {   // [раздел, коллекции]: свои коллекции человека сверху, дальше по списку разделов
+    const own = [], groups = new Map(SECTIONS.map((name) => [name, []]));
+    list.forEach((x) => {
+      const p = packs.find((q) => q.id === x.id);
+      const name = p ? p.section : '';
+      if (groups.has(name)) groups.get(name).push(x); else own.push(x);
+    });
+    return [['Мои коллекции', own]].concat(Array.from(groups.entries())).filter((g) => g[1].length);
+  }
   const countIdeas = (list) => list.reduce((sum, p) => sum + p.ideas.length, 0);
   function addPack(p, t) {
     const st = normStash({ title: p.title, note: p.note, color: p.color, createdAt: t, updatedAt: t, demo: true }, p.id);
@@ -1430,7 +1458,7 @@ button { cursor: pointer; }
     // Чем картотека отстала от каталога: исправленные тексты и ссылки готовых карточек. Отметки человека сохраняются,
     // а карточки, которые он правил сам (время правки отличается от времени создания), в список не попадают.
     // Снятая карточка (её не удалось подтвердить источником) уходит из картотеки по тому же правилу: запись { gone: id }.
-    const same = (a, b) => a.title === b.title && a.text === b.text && a.source === b.source && a.url === b.url && a.tags.join('|') === b.tags.join('|');
+    const same = (a, b) => a.title === b.title && a.text === b.text && a.take === b.take && a.source === b.source && a.url === b.url && a.tags.join('|') === b.tags.join('|');
     const untouched = (d) => d && d.demo && d.updatedAt === d.createdAt;
     const out = [];
     packs.forEach((p) => {
@@ -1442,7 +1470,7 @@ button { cursor: pointer; }
       p.ideas.forEach((it) => {
         const old = store.ideas.get(it.id);
         if (!old || !old.demo || old.updatedAt !== old.createdAt) return;
-        const fresh = normIdea(Object.assign({}, old, { title: it.title, text: it.text, source: it.source, url: it.url, tags: it.tags }), old.id);
+        const fresh = normIdea(Object.assign({}, old, { title: it.title, text: it.text, take: it.take, source: it.source, url: it.url, tags: it.tags }), old.id);
         if (!same(fresh, old)) out.push({ col: 'ideas', doc: fresh });
       });
     });
@@ -1574,10 +1602,24 @@ button { cursor: pointer; }
   function buildDeck(n, exclude) {
     // сначала непрочитанные (в случайном, но постоянном на день порядке), потом те, что читали давнее всего
     const salt = todayKey();
-    return Array.from(store.ideas.values()).filter((i) => !i.skip && !exclude.has(i.id))
-      .map((i) => ({ id: i.id, seen: i.seen ? 1 : 0, at: i.seenAt, r: hash32(i.id + salt) }))
-      .sort((a, b) => a.seen - b.seen || (a.seen ? a.at - b.at : 0) || a.r - b.r)
-      .slice(0, n).map((x) => x.id);
+    const pool = Array.from(store.ideas.values()).filter((i) => !i.skip && !exclude.has(i.id))
+      .map((i) => ({ id: i.id, stash: i.stash, saying: i.demo && !i.title, seen: i.seen ? 1 : 0, at: i.seenAt, r: hash32(i.id + salt) }))
+      .sort((a, b) => a.seen - b.seen || (a.seen ? a.at - b.at : 0) || a.r - b.r);
+    // порция пёстрая: из одной коллекции по одной карточке, высказываний и пословиц не больше двух из пяти и не подряд;
+    // когда так не выходит, берём первую подходящую, а потом просто первую
+    const quota = Math.max(1, Math.floor(n * 0.4)), used = new Set(), out = [];
+    let sayings = 0, last = false;
+    while (out.length < n && pool.length) {
+      const over = (c) => c.saying && sayings >= quota;
+      let at = pool[0].seen ? 0 : pool.findIndex((c) => !c.seen && !over(c) && !(c.saying && last) && !(c.stash && used.has(c.stash)));
+      if (at < 0) at = pool.findIndex((c) => !c.seen && !over(c));
+      const c = pool.splice(Math.max(0, at), 1)[0];
+      out.push(c.id);
+      used.add(c.stash);
+      last = c.saying;
+      if (c.saying) sayings++;
+    }
+    return out;
   }
   function deckState() {
     const key = todayKey();
@@ -1617,12 +1659,15 @@ button { cursor: pointer; }
       const lines = block.split('\n').map((l) => l.trim()).filter(Boolean);
       if (!lines.length || out.length >= 100) return;
       if (lines.length === 1) { const one = clean(lines[0]); if (one) out.push({ title: '', text: one }); return; }
-      out.push({ title: str(clean(lines[0]).replace(/[:.]$/, ''), 160), text: lines.slice(1).join('\n') });
+      // последняя строка вида «Вывод: …» становится выводом карточки
+      const m = lines.length > 2 && lines[lines.length - 1].match(/^вывод\s*[:.—–-]\s*(.+)$/i);
+      if (m) lines.pop();
+      out.push({ title: str(clean(lines[0]).replace(/[:.]$/, ''), 160), text: lines.slice(1).join('\n'), take: m ? m[1] : '' });
     });
     return out;
   }
   const CHAT_PROMPT = 'Выдели 7 ключевых идей из материала, который я пришлю следующим сообщением (книга, статья или конспект). ' +
-    'Формат ответа строго такой: первая строка — заголовок идеи до 60 знаков, без нумерации и кавычек; со следующей строки — текст идеи, 2–4 предложения простым языком; ' +
+    'Формат ответа строго такой: первая строка — заголовок идеи до 60 знаков, без нумерации и кавычек; со следующей строки — текст идеи, 2–4 предложения простым языком; последняя строка — вывод одной фразой, начинается со слова «Вывод:»; ' +
     'между идеями одна пустая строка. Без вступлений, списков, звёздочек и пояснений.';
   function aiPrompt(material, n) {
     return [
@@ -1631,10 +1676,11 @@ button { cursor: pointer; }
       'Требования к каждой идее:',
       '— "title": заголовок до 60 знаков, конкретный, без кавычек и точки в конце;',
       '— "text": 2–4 предложения, до 450 знаков, понятные без контекста, своими словами и без воды;',
+      '— "take": вывод одной фразой, до 100 знаков: что из этого следует для читателя;',
       '— "tags": 1–3 коротких тега строчными буквами.',
       'Пиши по-русски. Не выдумывай цифр, фактов и цитат, которых нет в материале.',
       'Ответь только JSON-объектом такого вида, без пояснений:',
-      '{"collection": "короткое название подборки", "source": "автор и название источника или пустая строка", "ideas": [{"title": "…", "text": "…", "tags": ["…"]}]}',
+      '{"collection": "короткое название подборки", "source": "автор и название источника или пустая строка", "ideas": [{"title": "…", "text": "…", "take": "…", "tags": ["…"]}]}',
       '',
       'Материал:',
       '<<<',
@@ -1644,7 +1690,7 @@ button { cursor: pointer; }
   }
   function parseAI(data) {
     const arr = Array.isArray(data) ? data : isObj(data) && Array.isArray(data.ideas) ? data.ideas : [];
-    const items = arr.filter(isObj).map((x) => ({ title: str(x.title, 160).trim(), text: str(x.text, 2000).trim(), tags: parseTags(x.tags) }))
+    const items = arr.filter(isObj).map((x) => ({ title: str(x.title, 160).trim(), text: str(x.text, 2000).trim(), take: str(x.take, 400).trim(), tags: parseTags(x.tags) }))
       .filter((x) => x.title || x.text).slice(0, 20);
     return { items: items, collection: isObj(data) ? str(data.collection, 120).trim() : '', source: isObj(data) ? str(data.source, 200).trim() : '' };
   }
@@ -1815,6 +1861,7 @@ button { cursor: pointer; }
         h('div', { class: 'rcard-kicker' }, h('i'), h('span', { class: 'ellip', text: s ? s.title : 'Без коллекции' })),
         idea.title ? h('h2', { class: 'rcard-title' }, h('span', { class: 'hl', text: idea.title })) : null,
         idea.text ? h('p', { class: 'rcard-text' + (idea.title ? '' : ' solo'), text: idea.text }) : null,
+        idea.take ? h('p', { class: 'rcard-take' }, h('b', { text: 'Вывод: ' }), h('span', { text: idea.take })) : null,
         foot.length ? h('div', { class: 'rcard-foot' }, foot) : null);
     }
     function endFace() {
@@ -2004,7 +2051,7 @@ button { cursor: pointer; }
   }
 
   function ideaAsText(idea) {
-    return [idea.title, idea.text, idea.source ? '— ' + idea.source : ''].filter(Boolean).join('\n\n');
+    return [idea.title, idea.text, idea.take ? 'Вывод: ' + idea.take : '', idea.source ? '— ' + idea.source : ''].filter(Boolean).join('\n\n');
   }
   function deleteIdeaWithUndo(id) {
     const old = removeIdea(id);
@@ -2073,9 +2120,10 @@ button { cursor: pointer; }
     const done = (stash) => { sheet.close(true); if (stash && !editing) go('c-' + stash); };
 
     function paneOne() {
-      const init = editing || { title: '', text: '', stash: opts.stash || '', source: opts.stash ? lastSource(opts.stash) : '', url: '', tags: [] };
+      const init = editing || { title: '', text: '', take: '', stash: opts.stash || '', source: opts.stash ? lastSource(opts.stash) : '', url: '', tags: [] };
       const title = h('input', { class: 'input', id: 'f-title', type: 'text', maxlength: '160', autocomplete: 'off', placeholder: 'Главная мысль одной строкой', value: init.title });
       const text = h('textarea', { class: 'textarea', id: 'f-text', rows: '6', maxlength: '6000', placeholder: 'Суть своими словами: два-четыре предложения', value: init.text });
+      const take = h('input', { class: 'input', id: 'f-take', type: 'text', maxlength: '400', autocomplete: 'off', placeholder: 'Что из этого следует, одной фразой', value: init.take });
       const counter = h('span', { class: 'counter' });
       const picker = stashPicker(init.stash, 'f');
       const source = h('input', { class: 'input', id: 'f-source', type: 'text', maxlength: '200', autocomplete: 'off', list: 'dl-sources', placeholder: 'Автор, книга, подкаст', value: init.source });
@@ -2085,7 +2133,7 @@ button { cursor: pointer; }
       const recount = () => { const n = text.value.length; counter.textContent = n + ' зн.'; counter.classList.toggle('warn', n > 700); };
       text.addEventListener('input', recount);
       recount();
-      const snap = () => [title.value, text.value, picker.sel.value, picker.name.value, source.value, url.value, tags.value].join('\u0001');
+      const snap = () => [title.value, text.value, take.value, picker.sel.value, picker.name.value, source.value, url.value, tags.value].join('\u0001');
       let base = snap();
       const fail = (message, control) => { err.textContent = message; err.hidden = false; if (control) control.focus(); return null; };
       function collect() {
@@ -2097,7 +2145,7 @@ button { cursor: pointer; }
         if (u && !/^https?:\/\/\S+$/i.test(u)) return fail('Ссылка должна начинаться с https://', url);
         const stash = picker.resolve();
         if (stash === null) return fail('Назовите новую коллекцию.', picker.name);
-        return { title: t, text: x, stash: stash, source: source.value.trim(), url: u, tags: parseTags(tags.value) };
+        return { title: t, text: x, take: take.value.trim(), stash: stash, source: source.value.trim(), url: u, tags: parseTags(tags.value) };
       }
       function save(again) {
         const data = collect();
@@ -2106,7 +2154,7 @@ button { cursor: pointer; }
         createIdea(data);
         if (again) {
           toast('Идея добавлена. Можно писать следующую.');
-          title.value = ''; text.value = ''; url.value = '';
+          title.value = ''; text.value = ''; take.value = ''; url.value = '';
           recount(); base = snap(); title.focus();
         } else { toast('Идея добавлена.'); sheet.close(true); }
       }
@@ -2118,7 +2166,7 @@ button { cursor: pointer; }
         tags.value = list.join(', ');
       } }, '#' + t))) : null;
       const el = h('div', { class: 'vstack form' },
-        field('Заголовок', title), field('Текст', text, counter), field('Коллекция', picker.el, null, picker.sel.id),
+        field('Заголовок', title), field('Текст', text, counter), field('Вывод', take), field('Коллекция', picker.el, null, picker.sel.id),
         field('Источник', source), field('Теги', h('div', { class: 'vstack tight' }, tags, tagChips), null, tags.id), field('Ссылка', url), err);
       return {
         el: el,
@@ -2151,7 +2199,7 @@ button { cursor: pointer; }
         const stash = picker.resolve();
         if (stash === null) { picker.name.focus(); return; }
         const src = source.value.trim(), t0 = Date.now();
-        parsed.forEach((p, k) => createIdea({ title: p.title, text: p.text, stash: stash, source: src, createdAt: t0 + k, updatedAt: t0 + k }));
+        parsed.forEach((p, k) => createIdea({ title: p.title, text: p.text, take: p.take, stash: stash, source: src, createdAt: t0 + k, updatedAt: t0 + k }));
         toast('Добавлено: ' + nIdeas(parsed.length) + '.');
         done(stash);
       }
@@ -2245,7 +2293,7 @@ button { cursor: pointer; }
         const stash = picker.resolve();
         if (stash === null) { picker.name.focus(); return; }
         const srcText = source.value.trim(), t0 = Date.now();
-        chosen.forEach((it, k) => createIdea({ title: it.title, text: it.text, tags: it.tags, stash: stash, source: srcText, createdAt: t0 + k, updatedAt: t0 + k }));
+        chosen.forEach((it, k) => createIdea({ title: it.title, text: it.text, take: it.take, tags: it.tags, stash: stash, source: srcText, createdAt: t0 + k, updatedAt: t0 + k }));
         toast('Сохранено: ' + nIdeas(chosen.length) + '.');
         state = 'idle'; src.value = '';
         done(stash);
@@ -2445,10 +2493,10 @@ button { cursor: pointer; }
     const gone = list.filter((u) => u.gone).length;
     const n = list.length - gone;
     const parts = [];
-    if (n) parts.push(n + ' ' + plural(n, 'карточка переписана', 'карточки переписаны', 'карточек переписано') + ' по источникам');
-    if (gone) parts.push(gone + ' ' + plural(gone, 'снята', 'сняты', 'снято') + ': подтвердить источником не удалось');
+    if (n) parts.push(n + ' ' + plural(n, 'карточка дополнена или исправлена', 'карточки дополнены или исправлены', 'карточек дополнено или исправлено'));
+    if (gone) parts.push(gone + ' ' + plural(gone, 'снята', 'сняты', 'снято'));
     return h('div', { class: 'notice inline' }, icon('spark', 18),
-      h('p', { text: 'В готовых подборках есть исправления: ' + parts.join('; ') + '. Ваши отметки на остальных сохранятся.' }),
+      h('p', { text: 'В готовых подборках есть исправления: ' + parts.join(', ') + '. Ваши отметки сохранятся.' }),
       btn('Обновить', () => { const k = refreshFromPacks(); toast('Обновлено карточек: ' + k + '.'); }, 'btn-sm btn-primary'));
   }
 
@@ -2585,7 +2633,7 @@ button { cursor: pointer; }
     if (words.length) {
       list = list.filter((i) => {
         const s = stashOf(i);
-        const hay = norm(i.title + '\n' + i.text + '\n' + i.source + '\n' + i.tags.join(' ') + '\n' + (s ? s.title : ''));
+        const hay = norm(i.title + '\n' + i.text + '\n' + i.take + '\n' + i.source + '\n' + i.tags.join(' ') + '\n' + (s ? s.title : ''));
         return words.every((w) => hay.includes(w));
       });
     }
@@ -2639,12 +2687,18 @@ button { cursor: pointer; }
       } else {
         const sts = sortedStashes();
         const avail = availablePacks();
-        const sig = 's' + sts.map((s) => { const l = ideasOf(s.id); return s.id + s.title + s.color + l.length + '/' + l.filter((i) => i.seen).length; }).join('|') +
+        const groups = bySection(sts);
+        const sig = 's' + groups.map((g) => g[0] + ':' + g[1].map((s) => { const l = ideasOf(s.id); return s.id + s.title + s.color + l.length + '/' + l.filter((i) => i.seen).length; }).join('|')).join('~') +
           '~' + avail.map((p) => p.id + (lib.fresh.includes(p.id) ? '*' : '')).join(',');
         if (sig === lastSig) return;
         lastSig = sig;
-        fill(body, h('div', { class: 'stashes' }, sts.map(stashCard),
-          h('button', { class: 'stash new', type: 'button', onclick: () => openStashForm() }, icon('plus', 20), 'Новая коллекция')),
+        const add = () => h('button', { class: 'stash new', type: 'button', onclick: () => openStashForm() }, icon('plus', 20), 'Новая коллекция');
+        const own = groups.length && groups[0][0] === 'Мои коллекции';
+        const shelf = (name, cards, count) => h('section', { class: 'block shelf' },
+          h('div', { class: 'block-head' }, h('h2', { text: name }), count ? h('span', { class: 'muted', text: count }) : null),
+          h('div', { class: 'stashes' }, cards));
+        fill(body, groups.map((g) => shelf(g[0], g[1].map(stashCard).concat(g[0] === 'Мои коллекции' ? [add()] : []), nIdeas(g[1].reduce((n, s) => n + ideasOf(s.id).length, 0)))),
+          own ? null : shelf('Мои коллекции', [add()], ''),
         avail.length ? h('section', { class: 'block' },
           h('div', { class: 'block-head' }, h('h2', { text: 'Каталог' }),
             avail.length > 1 ? h('button', { class: 'linkbtn', type: 'button', onclick: () => { const n = countIdeas(avail); addPacks(avail); toast('Добавлено: ' + nIdeas(n) + '.'); } }, 'Добавить все') : null),
