@@ -1120,13 +1120,16 @@ button { cursor: pointer; }
       set: persist,
       update: persist,
       remove: persist,
+      bulk: (fn) => fn(),
       pending: () => 0,
     };
   }
 
   /* ───────── хранение: облако страницы ─────────
      Документы: ideas/<id>, stashes/<id>, days/<ГГГГ-ММ-ДД>, app/state.
-     Память обновляется сразу, запись уходит в очередь: по одной операции на документ и не больше трёх одновременно. */
+     Память обновляется сразу, запись уходит в очередь: по одной операции на документ и не больше трёх одновременно.
+     У хранилища есть предел частоты обращений: о нём оно сообщает отказом resource_exhausted. Тогда вся очередь делает паузу
+     и дальше пишет по одному документу. Массовые записи (bulk) уступают дорогу действиям человека и повторяются до конца. */
   function CloudAdapter(db) {
     const LIFECYCLE = ['revoked', 'not_granted', 'capability_disabled', 'capability_removed', 'not_declared'];
     const NOTE_SLOW = 'Пока не получается связаться с хранилищем. Показано то, что удалось загрузить; остальное появится, когда вернётся связь.';
@@ -1136,7 +1139,8 @@ button { cursor: pointer; }
     const writers = new Map();   // путь документа → { busy, pending }
     const exists = new Set();    // документы, которые точно есть в хранилище
     const first = {}, cached = {}, fresh = {};
-    const waiters = [], retryList = [];
+    const waiters = [], crowd = [], retryList = [];
+    let lanes = 3, pauseUntil = 0, refusals = 0, low = false;
     let active = 0, pendingOps = 0, dead = false, olderBusy = false, olderDone = false, slowTimer = 0, lastFailToast = 0;
     let ready;
     const started = new Promise((r) => { ready = r; });
@@ -1234,30 +1238,35 @@ button { cursor: pointer; }
       emit();
     }
 
-    function acquire() {
-      if (active < 3) { active++; return Promise.resolve(); }
-      return new Promise((r) => waiters.push(r));
+    function acquire(op) {
+      if (active < lanes) { active++; return Promise.resolve(); }
+      return new Promise((r) => { if (!op.low) waiters.push(r); else if (op.after) crowd.unshift(r); else crowd.push(r); });
     }
-    function release() { const next = waiters.shift(); if (next) next(); else active--; }
+    function release() {
+      const next = active > lanes ? null : waiters.shift() || crowd.shift();
+      if (next) next(); else active--;
+    }
     function mergeOps(a, b) {
       if (!a || b.t !== 'update') return b;
       if (a.t === 'delete') return a;
-      return { t: a.t, data: deepMerge(a.data, b.data), full: b.full || a.full };
+      return Object.assign({}, a, { data: deepMerge(a.data, b.data), full: b.full || a.full });
     }
     function push(path, op) {
       if (dead) return;
+      if (low) op.low = true;
       let w = writers.get(path);
-      if (!w) { w = { busy: false, pending: null }; writers.set(path, w); }
+      if (!w) { w = { busy: false, pending: null, run: null }; writers.set(path, w); }
       if (!w.pending) pendingOps++;
       w.pending = mergeOps(w.pending, op);
-      if (!w.busy) pump(path, w);
+      if (!w.busy) w.run = pump(path, w);
     }
     async function pump(path, w) {
       w.busy = true;
       while (w.pending) {
         const op = w.pending;
         w.pending = null;
-        await acquire();
+        if (op.after) await Promise.all(op.after.map((other) => (writers.get(other) || {}).run));   // сначала должны записаться другие
+        await acquire(op);
         try { await exec(path, op, 0); } catch (e) { failed(path, op, e); } finally { release(); }
         pendingOps--;
       }
@@ -1265,16 +1274,25 @@ button { cursor: pointer; }
     }
     async function exec(path, op, attempt) {
       const ref = db.doc(path);
+      while (!dead && Date.now() < pauseUntil) await sleep(pauseUntil - Date.now() + 10);
+      if (dead) throw { code: 'revoked' };
       try {
         if (op.t === 'set') await ref.set(op.data);
         else if (op.t === 'update') await ref.update(op.data);
         else await ref.delete();
+        refusals = 0;
       } catch (e) {
         const code = e && e.code;
+        // Массовую запись повторяем, сколько понадобится: сдайся мы, карточка пропала бы из подборки.
+        if ((code === 'resource_exhausted' && (op.low || attempt < 8)) || (code === 'unavailable' && op.low)) {
+          lanes = 1;
+          refusals++;
+          pauseUntil = Math.max(pauseUntil, Date.now() + Math.min(30000, 300 * Math.pow(2, refusals)) + Math.random() * 200);
+          return exec(path, op, attempt + 1);
+        }
         if (code === 'unavailable' && attempt < 2) { await sleep(500 + Math.random() * 900); return exec(path, op, attempt + 1); }
-        if (code === 'resource_exhausted' && attempt < 5) { await sleep(1000 * Math.pow(2, attempt) + Math.random() * 400); return exec(path, op, attempt + 1); }
         // update отклоняется, если документа ещё нет: для дневника и настроек создаём его целиком
-        if (code === 'invalid_argument' && op.t === 'update' && op.full && attempt < 1) return exec(path, { t: 'set', data: plain(op.full()) }, 1);
+        if (code === 'invalid_argument' && op.t === 'update' && op.full) return exec(path, { t: 'set', data: plain(op.full()), low: op.low }, attempt);
         throw e;
       }
     }
@@ -1310,13 +1328,15 @@ button { cursor: pointer; }
         }, 10000);
         return started;
       },
-      set: function (col, id, data) { const path = col + '/' + id; exists.add(path); push(path, { t: 'set', data: plain(data) }); },
-      update: function (col, id, patch, full) {
+      // after — пути документов, которые должны записаться раньше этого
+      set: function (col, id, data, after) { const path = col + '/' + id; exists.add(path); push(path, { t: 'set', data: plain(data), after: after }); },
+      update: function (col, id, patch, full, after) {
         const path = col + '/' + id;
-        if (exists.has(path)) push(path, { t: 'update', data: plain(patch), full: full });
-        else if (full) { exists.add(path); push(path, { t: 'set', data: plain(full()) }); }
+        if (exists.has(path)) push(path, { t: 'update', data: plain(patch), full: full, after: after });
+        else if (full) { exists.add(path); push(path, { t: 'set', data: plain(full()), after: after }); }
       },
       remove: function (col, id) { const path = col + '/' + id; exists.delete(path); push(path, { t: 'delete' }); },
+      bulk: function (fn) { low = true; try { return fn(); } finally { low = false; } },
       pending: () => pendingOps,
     };
   }
@@ -1377,12 +1397,14 @@ button { cursor: pointer; }
   }
   function removeStash(id, withIdeas) {
     if (!store.stashes.has(id)) return;
-    ideasOf(id).forEach((i) => {
-      if (withIdeas) { store.ideas.delete(i.id); adapter.remove('ideas', i.id); }
-      else { store.ideas.set(i.id, normIdea(Object.assign({}, i, { stash: '' }), i.id)); adapter.update('ideas', i.id, { stash: '' }); }
+    adapter.bulk(() => {
+      ideasOf(id).forEach((i) => {
+        if (withIdeas) { store.ideas.delete(i.id); adapter.remove('ideas', i.id); }
+        else { store.ideas.set(i.id, normIdea(Object.assign({}, i, { stash: '' }), i.id)); adapter.update('ideas', i.id, { stash: '' }); }
+      });
+      store.stashes.delete(id);
+      adapter.remove('stashes', id);
     });
-    store.stashes.delete(id);
-    adapter.remove('stashes', id);
     emit();
   }
   function patchDay(key, patch) {
@@ -1391,9 +1413,9 @@ button { cursor: pointer; }
     adapter.update('days', key, patch, () => store.days.get(key));
     emit();
   }
-  function patchState(patch) {
+  function patchState(patch, after) {
     store.state = normState(Object.assign({}, store.state, patch));
-    adapter.update('app', 'state', patch, () => store.state);
+    adapter.update('app', 'state', patch, () => store.state, after);
     emit();
   }
   function markRead(id) {
@@ -1448,12 +1470,14 @@ button { cursor: pointer; }
     });
     // Коллекция записывается последней: если страницу закроют на середине, подборка снова будет предложена целиком,
     // а не останется в картотеке с пропавшими карточками.
-    adapter.set('stashes', st.id, st);
+    adapter.set('stashes', st.id, st, p.ideas.map((it) => 'ideas/' + it.id));
   }
   function addPacks(list, base) {
     const t = base || Date.now();
-    list.forEach((p, k) => addPack(p, t + k * 200));
-    seePacks();
+    adapter.bulk(() => {
+      list.forEach((p, k) => addPack(p, t + k * 200));
+      seePacks(list.map((p) => 'stashes/' + p.id));
+    });
     emit();
   }
   function packUpdates() {
@@ -1481,11 +1505,11 @@ button { cursor: pointer; }
   function refreshFromPacks() {
     // Локальная версия делает это сама при запуске; в облачной запись идёт только по кнопке, а не при загрузке страницы.
     const list = packUpdates();
-    list.forEach((u) => {
+    adapter.bulk(() => list.forEach((u) => {
       if (u.gone) { store.ideas.delete(u.gone); adapter.remove('ideas', u.gone); return; }
       (u.col === 'ideas' ? store.ideas : store.stashes).set(u.doc.id, u.doc);
       adapter.set(u.col, u.doc.id, u.doc);
-    });
+    }));
     if (list.length) emit();
     return list.length;
   }
@@ -1520,10 +1544,10 @@ button { cursor: pointer; }
       if (empty) maybeAutoOpen();   // первый запуск: карточки появились только сейчас
     }).catch(() => { /* каталог не загрузился: приложение работает с тем, что уже есть */ });
   }
-  function seePacks() {   // запоминаем, какие подборки каталога человек уже видел, чтобы не предлагать их как новые
+  function seePacks(after) {   // запоминаем, какие подборки каталога человек уже видел, чтобы не предлагать их как новые
     const seen = store.state.packsSeen;
     const more = packs.map((p) => p.id).filter((id) => !seen.includes(id));
-    if (more.length) patchState({ packsSeen: seen.concat(more) });
+    if (more.length) patchState({ packsSeen: seen.concat(more) }, after);
   }
   function interestRows() {   // по коллекциям: сколько прочитано, что зацепило, что мимо; сверху то, что цепляет чаще
     const rows = [];
@@ -1543,20 +1567,24 @@ button { cursor: pointer; }
       .join('\n');
   }
   function removeDemo() {
-    Array.from(store.ideas.values()).forEach((i) => { if (i.demo) { store.ideas.delete(i.id); adapter.remove('ideas', i.id); } });
-    Array.from(store.stashes.values()).forEach((s) => {
-      if (!s.demo) return;
-      let used = false;
-      store.ideas.forEach((i) => { if (i.stash === s.id) used = true; });
-      if (used) { store.stashes.set(s.id, Object.assign({}, s, { demo: false })); adapter.update('stashes', s.id, { demo: false }); }
-      else { store.stashes.delete(s.id); adapter.remove('stashes', s.id); }
+    adapter.bulk(() => {
+      Array.from(store.ideas.values()).forEach((i) => { if (i.demo) { store.ideas.delete(i.id); adapter.remove('ideas', i.id); } });
+      Array.from(store.stashes.values()).forEach((s) => {
+        if (!s.demo) return;
+        let used = false;
+        store.ideas.forEach((i) => { if (i.stash === s.id) used = true; });
+        if (used) { store.stashes.set(s.id, Object.assign({}, s, { demo: false })); adapter.update('stashes', s.id, { demo: false }); }
+        else { store.stashes.delete(s.id); adapter.remove('stashes', s.id); }
+      });
     });
     emit();
   }
   function wipeAll() {
-    Array.from(store.ideas.keys()).forEach((id) => { store.ideas.delete(id); adapter.remove('ideas', id); });
-    Array.from(store.stashes.keys()).forEach((id) => { store.stashes.delete(id); adapter.remove('stashes', id); });
-    Array.from(store.days.keys()).forEach((id) => { store.days.delete(id); adapter.remove('days', id); });
+    adapter.bulk(() => {
+      Array.from(store.ideas.keys()).forEach((id) => { store.ideas.delete(id); adapter.remove('ideas', id); });
+      Array.from(store.stashes.keys()).forEach((id) => { store.stashes.delete(id); adapter.remove('stashes', id); });
+      Array.from(store.days.keys()).forEach((id) => { store.days.delete(id); adapter.remove('days', id); });
+    });
     emit();
   }
   function exportPayload() {
@@ -1571,31 +1599,33 @@ button { cursor: pointer; }
     try { data = JSON.parse(text); } catch (e) { return { error: 'Не получилось прочитать файл: это не копия данных «Сути».' }; }
     if (!isObj(data) || !Array.isArray(data.ideas)) return { error: 'В этом файле нет списка идей.' };
     let added = 0, updated = 0;
-    (Array.isArray(data.stashes) ? data.stashes : []).forEach((s) => {
-      if (!isObj(s) || !ID_RE.test(String(s.id))) return;
-      const st = normStash(s, s.id);
-      store.stashes.set(st.id, st);
-      adapter.set('stashes', st.id, st);
-    });
-    data.ideas.slice(0, 5000).forEach((it) => {
-      if (!isObj(it)) return;
-      const id = ID_RE.test(String(it.id)) ? it.id : newId();
-      const idea = normIdea(it, id);
-      if (!idea.title && !idea.text) return;
-      if (!idea.createdAt) { idea.createdAt = Date.now(); idea.updatedAt = idea.createdAt; }
-      if (store.ideas.has(id)) updated++; else added++;
-      store.ideas.set(id, idea);
-      adapter.set('ideas', id, idea);
-    });
-    if (isObj(data.days)) {
-      for (const k in data.days) {
-        if (!DAY_RE.test(k)) continue;
-        const d = normDay(data.days[k], k);
-        if (!Object.keys(d.ids).length) continue;
-        const have = store.days.get(k);
-        patchDay(k, d.deck.length && !(have && have.deck.length) ? { ids: d.ids, deck: d.deck } : { ids: d.ids });
+    adapter.bulk(() => {
+      (Array.isArray(data.stashes) ? data.stashes : []).forEach((s) => {
+        if (!isObj(s) || !ID_RE.test(String(s.id))) return;
+        const st = normStash(s, s.id);
+        store.stashes.set(st.id, st);
+        adapter.set('stashes', st.id, st);
+      });
+      data.ideas.slice(0, 5000).forEach((it) => {
+        if (!isObj(it)) return;
+        const id = ID_RE.test(String(it.id)) ? it.id : newId();
+        const idea = normIdea(it, id);
+        if (!idea.title && !idea.text) return;
+        if (!idea.createdAt) { idea.createdAt = Date.now(); idea.updatedAt = idea.createdAt; }
+        if (store.ideas.has(id)) updated++; else added++;
+        store.ideas.set(id, idea);
+        adapter.set('ideas', id, idea);
+      });
+      if (isObj(data.days)) {
+        for (const k in data.days) {
+          if (!DAY_RE.test(k)) continue;
+          const d = normDay(data.days[k], k);
+          if (!Object.keys(d.ids).length) continue;
+          const have = store.days.get(k);
+          patchDay(k, d.deck.length && !(have && have.deck.length) ? { ids: d.ids, deck: d.deck } : { ids: d.ids });
+        }
       }
-    }
+    });
     emit();
     return { added: added, updated: updated };
   }
@@ -2485,25 +2515,29 @@ button { cursor: pointer; }
     const names = fresh.slice(0, 3).map((p) => '«' + p.title + '»').join(', ') + (fresh.length > 3 ? ' и ещё ' + (fresh.length - 3) : '');
     // Страница в Claude ничего не пишет без действия человека, поэтому здесь одна кнопка на всё сразу:
     // добавить новые подборки и заодно исправить старые карточки.
-    const n = countIdeas(fresh), fixes = packUpdates().length;
+    const n = countIdeas(fresh), fixes = fixesText();
     return h('div', { class: 'notice inline' }, icon('spark', 18),
       h('p', { text: 'В каталоге новые подборки: ' + names + '. Всего ' + nIdeas(n) + '.' +
-        (fixes ? ' Заодно обновятся старые карточки (' + fixes + '), ваши отметки сохранятся.' : '') }),
+        (fixes ? ' Заодно в старых: ' + fixes + '. Ваши отметки сохранятся.' : '') }),
       btn('Добавить все', () => { refreshFromPacks(); addPacks(fresh); toast('Добавлено: ' + nIdeas(n) + '.'); }, 'btn-sm btn-primary'),
-      btn('Выбрать', openCatalog, 'btn-sm btn-line'), btn('Позже', seePacks, 'btn-sm btn-line'));
+      btn('Выбрать', openCatalog, 'btn-sm btn-line'), btn('Позже', () => seePacks(), 'btn-sm btn-line'));
   }
-
-  function updatesNote() {
-    if (store.mode !== 'cloud' || !packs.length) return null;
+  function fixesText() {   // «96 карточек дополнено или исправлено, 5 снято»; пустая строка, когда исправлять нечего
     const list = packUpdates();
-    if (!list.length) return null;
     const gone = list.filter((u) => u.gone).length;
     const n = list.length - gone;
     const parts = [];
     if (n) parts.push(n + ' ' + plural(n, 'карточка дополнена или исправлена', 'карточки дополнены или исправлены', 'карточек дополнено или исправлено'));
     if (gone) parts.push(gone + ' ' + plural(gone, 'снята', 'сняты', 'снято'));
+    return parts.join(', ');
+  }
+
+  function updatesNote() {
+    if (store.mode !== 'cloud' || !packs.length) return null;
+    const fixes = fixesText();
+    if (!fixes) return null;
     return h('div', { class: 'notice inline' }, icon('spark', 18),
-      h('p', { text: 'В готовых подборках есть исправления: ' + parts.join(', ') + '. Ваши отметки сохранятся.' }),
+      h('p', { text: 'В готовых подборках есть исправления: ' + fixes + '. Ваши отметки сохранятся.' }),
       btn('Обновить', () => { const k = refreshFromPacks(); toast('Обновлено карточек: ' + k + '.'); }, 'btn-sm btn-primary'));
   }
 
@@ -2869,7 +2903,7 @@ button { cursor: pointer; }
         btn('Обновить', () => location.reload(), 'btn-sm btn-primary')) : null,
       store.note ? h('div', { class: 'notice', role: 'status' }, icon('info', 18), h('p', { text: store.note }),
         store.retry ? btn('Повторить', store.retry, 'btn-sm btn-line') : null) : null,
-      busy ? h('div', { class: 'notice', role: 'status' }, h('i', { class: 'spin' }), h('p', { text: 'Сохраняю изменения в облако, осталось: ' + pend + '.' })) : null);
+      busy ? h('div', { class: 'notice', role: 'status' }, h('i', { class: 'spin' }), h('p', { text: 'Сохраняю изменения в облако, осталось: ' + pend + '. Читать можно, но страницу пока не закрывайте.' })) : null);
   }
   function syncSources() {
     const seen = [];
