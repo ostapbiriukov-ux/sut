@@ -992,6 +992,7 @@ button { cursor: pointer; }
     if (isObj(raw.ids)) for (const k in raw.ids) if (raw.ids[k]) ids[k] = 1;
     return { d: id, deck: Array.isArray(raw.deck) ? raw.deck.filter((x) => typeof x === 'string').slice(0, 100) : [], ids: ids };
   }
+  const idList = (list, max) => (Array.isArray(list) ? list.filter((x) => typeof x === 'string' && ID_RE.test(x)).slice(0, max) : []);
   function normState(raw) {
     raw = raw || {};
     return {
@@ -999,7 +1000,8 @@ button { cursor: pointer; }
       theme: raw.theme === 'light' || raw.theme === 'dark' ? raw.theme : 'system',
       demoNote: !!raw.demoNote,
       autoOpen: raw.autoOpen !== false,   // при запуске сразу показывать первую непрочитанную карточку дня
-      packsSeen: Array.isArray(raw.packsSeen) ? raw.packsSeen.filter((x) => typeof x === 'string' && ID_RE.test(x)).slice(0, 500) : [],
+      packsSeen: idList(raw.packsSeen, 500),
+      gone: idList(raw.gone, 5000),         // облако: id подборок и карточек каталога, которые человек убрал
     };
   }
 
@@ -1126,7 +1128,8 @@ button { cursor: pointer; }
   }
 
   /* ───────── хранение: облако страницы ─────────
-     Документы: ideas/<id>, stashes/<id>, days/<ГГГГ-ММ-ДД>, app/state.
+     Документы: ideas/<id>, stashes/<id>, days/<ГГГГ-ММ-ДД>, app/state. Готовые карточки берутся из каталога (layCatalog),
+     здесь лежит только то, что сделал человек.
      Память обновляется сразу, запись уходит в очередь: по одной операции на документ и не больше трёх одновременно.
      У хранилища есть предел частоты обращений: о нём оно сообщает отказом resource_exhausted. Тогда вся очередь делает паузу
      и дальше пишет по одному документу. Массовые записи (bulk) уступают дорогу действиям человека и повторяются до конца. */
@@ -1153,7 +1156,7 @@ button { cursor: pointer; }
       const definitive = all && NAMES.every((n) => !cached[n]);
       store.syncing = !definitive;
       if (definitive) { clearTimeout(slowTimer); if (store.note === NOTE_SLOW) store.note = ''; }
-      if (definitive || (all && store.ideas.size > 0)) becomeReady();
+      if (definitive || (all && exists.size > 0)) becomeReady();
     }
 
     function applyDoc(path, snap) {
@@ -1190,11 +1193,13 @@ button { cursor: pointer; }
       }
       settle(name, snap.metadata);
       if (full && !snap.metadata.fromCache) loadOlder(floor);
+      layCatalog();
       emit();
     }
     function onState(snap) {
       if (!writers.has('app/state')) applyDoc('app/state', snap);
       settle('state', snap.metadata);
+      layCatalog();
       emit();
     }
     async function loadOlder(before) {
@@ -1204,7 +1209,8 @@ button { cursor: pointer; }
         let cursor = before;
         for (let guard = 0; guard < 30; guard++) {
           const snap = await db.collection('ideas').where('id', '<', cursor).orderBy('id', 'desc').limit(PAGE).get();
-          snap.docs.forEach((d) => { const path = 'ideas/' + d.id; if (!writers.has(path) && !store.ideas.has(d.id)) applyDoc(path, d); });
+          snap.docs.forEach((d) => { const path = 'ideas/' + d.id; if (!writers.has(path) && !exists.has(path)) applyDoc(path, d); });
+          layCatalog();
           emit();
           if (snap.size < PAGE) break;
           cursor = snap.docs[snap.docs.length - 1].id;
@@ -1240,7 +1246,7 @@ button { cursor: pointer; }
 
     function acquire(op) {
       if (active < lanes) { active++; return Promise.resolve(); }
-      return new Promise((r) => { if (!op.low) waiters.push(r); else if (op.after) crowd.unshift(r); else crowd.push(r); });
+      return new Promise((r) => { (op.low ? crowd : waiters).push(r); });
     }
     function release() {
       const next = active > lanes ? null : waiters.shift() || crowd.shift();
@@ -1255,17 +1261,16 @@ button { cursor: pointer; }
       if (dead) return;
       if (low) op.low = true;
       let w = writers.get(path);
-      if (!w) { w = { busy: false, pending: null, run: null }; writers.set(path, w); }
+      if (!w) { w = { busy: false, pending: null }; writers.set(path, w); }
       if (!w.pending) pendingOps++;
       w.pending = mergeOps(w.pending, op);
-      if (!w.busy) w.run = pump(path, w);
+      if (!w.busy) pump(path, w);
     }
     async function pump(path, w) {
       w.busy = true;
       while (w.pending) {
         const op = w.pending;
         w.pending = null;
-        if (op.after) await Promise.all(op.after.map((other) => (writers.get(other) || {}).run));   // сначала должны записаться другие
         await acquire(op);
         try { await exec(path, op, 0); } catch (e) { failed(path, op, e); } finally { release(); }
         pendingOps--;
@@ -1283,7 +1288,7 @@ button { cursor: pointer; }
         refusals = 0;
       } catch (e) {
         const code = e && e.code;
-        // Массовую запись повторяем, сколько понадобится: сдайся мы, карточка пропала бы из подборки.
+        // Массовую запись повторяем, сколько понадобится: сдайся мы, часть карточек из загруженной копии пропала бы.
         if ((code === 'resource_exhausted' && (op.low || attempt < 8)) || (code === 'unavailable' && op.low)) {
           lanes = 1;
           refusals++;
@@ -1291,8 +1296,9 @@ button { cursor: pointer; }
           return exec(path, op, attempt + 1);
         }
         if (code === 'unavailable' && attempt < 2) { await sleep(500 + Math.random() * 900); return exec(path, op, attempt + 1); }
-        // update отклоняется, если документа ещё нет: для дневника и настроек создаём его целиком
-        if (code === 'invalid_argument' && op.t === 'update' && op.full) return exec(path, { t: 'set', data: plain(op.full()), low: op.low }, attempt);
+        // update отклоняется, если документа ещё нет: дневник, настройки и готовую карточку создаём целиком
+        const whole = code === 'invalid_argument' && op.t === 'update' && op.full && op.full();
+        if (whole) return exec(path, { t: 'set', data: plain(whole), low: op.low }, attempt);
         throw e;
       }
     }
@@ -1311,7 +1317,7 @@ button { cursor: pointer; }
       try {
         const snap = await db.doc(path).get();
         const w = writers.get(path);
-        if (!w || !w.pending) { applyDoc(path, snap); emit(); }
+        if (!w || !w.pending) { applyDoc(path, snap); layCatalog(); emit(); }
       } catch (e) { /* останется как есть до следующего снимка */ }
     }
 
@@ -1328,14 +1334,17 @@ button { cursor: pointer; }
         }, 10000);
         return started;
       },
-      // after — пути документов, которые должны записаться раньше этого
-      set: function (col, id, data, after) { const path = col + '/' + id; exists.add(path); push(path, { t: 'set', data: plain(data), after: after }); },
-      update: function (col, id, patch, full, after) {
+      set: function (col, id, data) { const path = col + '/' + id; exists.add(path); push(path, { t: 'set', data: plain(data) }); },
+      update: function (col, id, patch, full) {
         const path = col + '/' + id;
-        if (exists.has(path)) push(path, { t: 'update', data: plain(patch), full: full, after: after });
-        else if (full) { exists.add(path); push(path, { t: 'set', data: plain(full()), after: after }); }
+        // Пока хранилище не ответило, неизвестно, есть ли в нём документ. Пробуем дополнить: целиком он создастся, только если
+        // его там нет, и отметки с другого устройства не затрутся.
+        if (exists.has(path) || (full && (store.syncing || olderBusy))) { exists.add(path); push(path, { t: 'update', data: plain(patch), full: full }); }
+        else if (full) { exists.add(path); push(path, { t: 'set', data: plain(full()) }); }
       },
-      remove: function (col, id) { const path = col + '/' + id; exists.delete(path); push(path, { t: 'delete' }); },
+      remove: function (col, id) { const path = col + '/' + id; if (exists.delete(path)) push(path, { t: 'delete' }); },
+      has: (col, id) => exists.has(col + '/' + id),
+      used: () => exists.size > 0,
       bulk: function (fn) { low = true; try { return fn(); } finally { low = false; } },
       pending: () => pendingOps,
     };
@@ -1363,7 +1372,7 @@ button { cursor: pointer; }
     const old = store.ideas.get(id);
     if (!old) return;
     store.ideas.set(id, normIdea(Object.assign({}, old, patch), id));
-    adapter.update('ideas', id, patch);
+    adapter.update('ideas', id, patch, shelf.ideas.has(id) ? () => store.ideas.get(id) : null);   // готовой карточки в облаке может ещё не быть
     emit();
   }
   function removeIdea(id) {
@@ -1371,10 +1380,12 @@ button { cursor: pointer; }
     if (!old) return null;
     store.ideas.delete(id);
     adapter.remove('ideas', id);
+    setGone([id], true);
     emit();
     return old;
   }
   function restoreIdea(idea) {
+    setGone([idea.id], false);
     store.ideas.set(idea.id, idea);
     adapter.set('ideas', idea.id, idea);
     emit();
@@ -1399,9 +1410,9 @@ button { cursor: pointer; }
     if (!store.stashes.has(id)) return;
     adapter.bulk(() => {
       ideasOf(id).forEach((i) => {
-        if (withIdeas) { store.ideas.delete(i.id); adapter.remove('ideas', i.id); }
-        else { store.ideas.set(i.id, normIdea(Object.assign({}, i, { stash: '' }), i.id)); adapter.update('ideas', i.id, { stash: '' }); }
+        if (withIdeas) { store.ideas.delete(i.id); adapter.remove('ideas', i.id); } else patchIdea(i.id, { stash: '' });
       });
+      setGone([id], true);
       store.stashes.delete(id);
       adapter.remove('stashes', id);
     });
@@ -1413,9 +1424,9 @@ button { cursor: pointer; }
     adapter.update('days', key, patch, () => store.days.get(key));
     emit();
   }
-  function patchState(patch, after) {
+  function patchState(patch) {
     store.state = normState(Object.assign({}, store.state, patch));
-    adapter.update('app', 'state', patch, () => store.state, after);
+    adapter.update('app', 'state', patch, () => store.state);
     emit();
   }
   function markRead(id) {
@@ -1428,10 +1439,46 @@ button { cursor: pointer; }
     mark[id] = 1;
     patchDay(key, { ids: mark });
     patchIdea(id, { seen: idea.seen + 1, seenAt: Date.now() });
+    if (store.mode === 'cloud') seePacks();   // человек начал читать: сообщение о новых карточках больше не нужно
   }
+
   /* ───────── каталог готовых подборок ─────────
-     Подборка каталога становится коллекцией с тем же id; «добавлена» значит, что такая коллекция есть в картотеке. */
+     Подборка каталога становится коллекцией с тем же id; «добавлена» значит, что такая коллекция есть в картотеке.
+     В браузере и в установленном приложении подборки копируются в картотеку (syncCatalog). В облаке они живут только в памяти
+     страницы (layCatalog), а в хранилище лежит то, что сделал человек: отметки, правки, свои карточки. Поэтому новое и
+     исправленное появляется и там само, хотя при загрузке страница ничего не записывает. Что человек убрал, помнит state.gone. */
   let packs = [];
+  const SHELF_AT = 1795478400000;   // 24.11.2026: готовые карточки старше своих; то же время, что SEED_TS в build.py
+  const shelf = { ideas: new Map(), stashes: new Map() };   // каталог в том виде, в каком он раскладывается в облаке
+  function usePacks(list) {
+    packs = list;
+    shelf.ideas.clear(); shelf.stashes.clear();
+    packs.forEach((p, k) => {
+      const t = SHELF_AT + k * 200;
+      shelf.stashes.set(p.id, normStash({ title: p.title, note: p.note, color: p.color, createdAt: t, updatedAt: t, demo: true }, p.id));
+      p.ideas.forEach((it, j) => shelf.ideas.set(it.id, normIdea(Object.assign({}, it, { stash: p.id, createdAt: t + 1 + j, updatedAt: t + 1 + j, demo: true }), it.id)));
+    });
+  }
+  function layCatalog() {   // облако: каталог поверх того, что пришло из хранилища; меняется только память страницы
+    if (store.mode !== 'cloud' || !packs.length) return;
+    packUpdates().forEach((u) => { if (u.gone) store.ideas.delete(u.gone); else store[u.col].set(u.doc.id, u.doc); });
+    const gone = new Set(store.state.gone);
+    const lay = (col, id, off) => {
+      if (off) { if (!adapter.has(col, id)) store[col].delete(id); }
+      else if (!store[col].has(id)) store[col].set(id, shelf[col].get(id));
+    };
+    packs.forEach((p) => {
+      const off = gone.has(p.id);
+      lay('stashes', p.id, off);
+      p.ideas.forEach((it) => lay('ideas', it.id, off || gone.has(it.id)));
+    });
+  }
+  function setGone(ids, off) {   // облако: человек убрал готовое (off) или вернул
+    if (store.mode !== 'cloud') return;
+    const now = new Set(store.state.gone), was = now.size;
+    ids.forEach((id) => { if (!off) now.delete(id); else if (shelf.ideas.has(id) || shelf.stashes.has(id)) now.add(id); });
+    if (now.size !== was) patchState({ gone: Array.from(now) });
+  }
   function cleanPacks(list) {
     return (Array.isArray(list) ? list : []).filter((p) => isObj(p) && ID_RE.test(String(p.id)) && Array.isArray(p.ideas)).map((p) => ({
       id: p.id,
@@ -1461,6 +1508,7 @@ button { cursor: pointer; }
   function addPack(p, t) {
     const st = normStash({ title: p.title, note: p.note, color: p.color, createdAt: t, updatedAt: t, demo: true }, p.id);
     store.stashes.set(st.id, st);
+    adapter.set('stashes', st.id, st);
     p.ideas.forEach((it, k) => {
       const old = store.ideas.get(it.id);   // идея могла остаться от удалённой коллекции: её отметки сохраняем
       const keep = old ? { fav: old.fav, skip: old.skip, seen: old.seen, seenAt: old.seenAt } : null;
@@ -1468,16 +1516,20 @@ button { cursor: pointer; }
       store.ideas.set(idea.id, idea);
       adapter.set('ideas', idea.id, idea);
     });
-    // Коллекция записывается последней: если страницу закроют на середине, подборка снова будет предложена целиком,
-    // а не останется в картотеке с пропавшими карточками.
-    adapter.set('stashes', st.id, st, p.ideas.map((it) => 'ideas/' + it.id));
   }
   function addPacks(list, base) {
-    const t = base || Date.now();
-    adapter.bulk(() => {
+    if (store.mode === 'cloud') {
+      setGone(list.reduce((ids, p) => ids.concat(p.id, p.ideas.map((it) => it.id)), []), false);
+      list.forEach((p) => p.ideas.forEach((it) => {   // карточки, оставленные без коллекции, возвращаются в свою подборку
+        const old = store.ideas.get(it.id);
+        if (old && !old.stash) patchIdea(it.id, { stash: p.id });
+      }));
+      layCatalog();
+    } else {
+      const t = base || Date.now();
       list.forEach((p, k) => addPack(p, t + k * 200));
-      seePacks(list.map((p) => 'stashes/' + p.id));
-    });
+    }
+    seePacks();
     emit();
   }
   function packUpdates() {
@@ -1503,19 +1555,17 @@ button { cursor: pointer; }
     return out;
   }
   function refreshFromPacks() {
-    // Локальная версия делает это сама при запуске; в облачной запись идёт только по кнопке, а не при загрузке страницы.
     const list = packUpdates();
-    adapter.bulk(() => list.forEach((u) => {
+    list.forEach((u) => {
       if (u.gone) { store.ideas.delete(u.gone); adapter.remove('ideas', u.gone); return; }
-      (u.col === 'ideas' ? store.ideas : store.stashes).set(u.doc.id, u.doc);
+      store[u.col].set(u.doc.id, u.doc);
       adapter.set(u.col, u.doc.id, u.doc);
-    }));
+    });
     if (list.length) emit();
     return list.length;
   }
   function syncCatalog(quiet) {
-    // Локальная версия ведёт себя как лента: исправления, снятые карточки и новые подборки каталога подхватываются сами.
-    // Облачная при загрузке этого не делает (страница в Claude не пишет в хранилище без действия человека): там кнопки.
+    // Локальная версия: исправления, снятые карточки и новые подборки каталога подхватываются сами. Для облачной см. layCatalog.
     // Подборку, которую человек видел и убрал, обратно не возвращаем: добавляются только те, которых он ещё не видел.
     if (store.mode !== 'local' || !packs.length) return 0;
     const first = !store.ideas.size && !store.stashes.size && !store.state.packsSeen.length;
@@ -1536,18 +1586,26 @@ button { cursor: pointer; }
       if (!Array.isArray(list)) return;
       const fresh = cleanPacks(list);
       if (JSON.stringify(fresh) === JSON.stringify(packs)) return;
-      packs = fresh;
-      if (!store.ready) return;   // хранилище ещё открывается: каталог применится при его запуске
       const empty = !store.ideas.size;
+      usePacks(fresh);
+      layCatalog();
+      if (!store.ready) return;   // хранилище ещё открывается: каталог применится при его запуске
       syncCatalog();
       emit();
+      if (!subs.size) return;     // приложение ещё открывается: остальное сделает boot
+      announceNew();
       if (empty) maybeAutoOpen();   // первый запуск: карточки появились только сейчас
     }).catch(() => { /* каталог не загрузился: приложение работает с тем, что уже есть */ });
   }
-  function seePacks(after) {   // запоминаем, какие подборки каталога человек уже видел, чтобы не предлагать их как новые
+  function announceNew() {   // облако: сколько карточек прибавилось с прошлого раза (в локальной версии об этом говорит syncCatalog)
+    if (store.mode !== 'cloud' || !adapter.used()) return;
+    const n = countIdeas(packs.filter((p) => store.stashes.has(p.id) && !adapter.has('stashes', p.id) && !store.state.packsSeen.includes(p.id)));
+    if (n) toast('В ленте новые карточки: ' + n + '.');
+  }
+  function seePacks() {   // запоминаем, какие подборки каталога человек уже видел, чтобы не объявлять их новыми
     const seen = store.state.packsSeen;
     const more = packs.map((p) => p.id).filter((id) => !seen.includes(id));
-    if (more.length) patchState({ packsSeen: seen.concat(more) }, after);
+    if (more.length) patchState({ packsSeen: seen.concat(more) });
   }
   function interestRows() {   // по коллекциям: сколько прочитано, что зацепило, что мимо; сверху то, что цепляет чаще
     const rows = [];
@@ -1568,12 +1626,13 @@ button { cursor: pointer; }
   }
   function removeDemo() {
     adapter.bulk(() => {
+      setGone(packs.map((p) => p.id), true);
       Array.from(store.ideas.values()).forEach((i) => { if (i.demo) { store.ideas.delete(i.id); adapter.remove('ideas', i.id); } });
       Array.from(store.stashes.values()).forEach((s) => {
         if (!s.demo) return;
         let used = false;
         store.ideas.forEach((i) => { if (i.stash === s.id) used = true; });
-        if (used) { store.stashes.set(s.id, Object.assign({}, s, { demo: false })); adapter.update('stashes', s.id, { demo: false }); }
+        if (used) { store.stashes.set(s.id, Object.assign({}, s, { demo: false })); adapter.update('stashes', s.id, { demo: false }, () => store.stashes.get(s.id)); }
         else { store.stashes.delete(s.id); adapter.remove('stashes', s.id); }
       });
     });
@@ -1581,6 +1640,7 @@ button { cursor: pointer; }
   }
   function wipeAll() {
     adapter.bulk(() => {
+      setGone(packs.map((p) => p.id), true);
       Array.from(store.ideas.keys()).forEach((id) => { store.ideas.delete(id); adapter.remove('ideas', id); });
       Array.from(store.stashes.keys()).forEach((id) => { store.stashes.delete(id); adapter.remove('stashes', id); });
       Array.from(store.days.keys()).forEach((id) => { store.days.delete(id); adapter.remove('days', id); });
@@ -1599,10 +1659,14 @@ button { cursor: pointer; }
     try { data = JSON.parse(text); } catch (e) { return { error: 'Не получилось прочитать файл: это не копия данных «Сути».' }; }
     if (!isObj(data) || !Array.isArray(data.ideas)) return { error: 'В этом файле нет списка идей.' };
     let added = 0, updated = 0;
+    const back = [];   // готовое, которое есть в копии: если человек его убирал, оно возвращается
+    // нетронутое готовое в облаке не переписываем в хранилище: его и так показывает каталог
+    const plainReady = (x) => store.mode === 'cloud' && x.demo && x.updatedAt === x.createdAt && !x.seen && !x.fav && !x.skip;
     adapter.bulk(() => {
       (Array.isArray(data.stashes) ? data.stashes : []).forEach((s) => {
         if (!isObj(s) || !ID_RE.test(String(s.id))) return;
         const st = normStash(s, s.id);
+        if (shelf.stashes.has(st.id)) { back.push(st.id); if (plainReady(st)) return; }
         store.stashes.set(st.id, st);
         adapter.set('stashes', st.id, st);
       });
@@ -1613,9 +1677,11 @@ button { cursor: pointer; }
         if (!idea.title && !idea.text) return;
         if (!idea.createdAt) { idea.createdAt = Date.now(); idea.updatedAt = idea.createdAt; }
         if (store.ideas.has(id)) updated++; else added++;
+        if (shelf.ideas.has(id)) { back.push(id); if (plainReady(idea) && idea.stash === shelf.ideas.get(id).stash) return; }
         store.ideas.set(id, idea);
         adapter.set('ideas', id, idea);
       });
+      setGone(back, false);
       if (isObj(data.days)) {
         for (const k in data.days) {
           if (!DAY_RE.test(k)) continue;
@@ -1626,6 +1692,7 @@ button { cursor: pointer; }
         }
       }
     });
+    layCatalog();
     emit();
     return { added: added, updated: updated };
   }
@@ -2469,10 +2536,10 @@ button { cursor: pointer; }
       h('span', { class: 'stash-title', text: st.title }),
       h('span', { class: 'stash-meta', text: list.length ? 'прочитано ' + read + ' из ' + list.length : 'пока пусто' }));
   }
-  function packRow(p, isNew) {
+  function packRow(p) {
     return h('div', { class: 'pack mk-' + p.color },
       h('div', { class: 'pack-main' },
-        h('span', { class: 'pack-title' }, h('i'), h('span', { text: p.title }), isNew ? h('span', { class: 'badge', text: 'новая' }) : null),
+        h('span', { class: 'pack-title' }, h('i'), h('span', { text: p.title })),
         p.note ? h('span', { class: 'hint', text: p.note }) : null,
         h('span', { class: 'pack-meta', text: nIdeas(p.ideas.length) })),
       btn('Добавить', () => { addPacks([p]); toast('Подборка «' + p.title + '» добавлена: ' + nIdeas(p.ideas.length) + '.'); }, 'btn-sm btn-line', 'plus'));
@@ -2498,7 +2565,6 @@ button { cursor: pointer; }
         packs.length ? btn('Взять готовые подборки', openCatalog, 'btn-line', 'cards') : null));
   }
   function openCatalog() {
-    lib.fresh = newPacks().map((p) => p.id);   // чтобы метка «новая» пережила отметку о просмотре
     seePacks();
     lib.tab = 'stashes';
     go('library');
@@ -2509,38 +2575,6 @@ button { cursor: pointer; }
       h('p', { text: 'Для начала здесь лежат готовые подборки на разные темы. Отмечайте при чтении «Зацепило» и «Не моё»: так станет видно, что вам интересно, а лишнее перестанет попадаться.' }),
       btn('Понятно', () => patchState({ demoNote: true }), 'btn-sm btn-line'));
   }
-  function packsNote() {
-    const fresh = newPacks();
-    if (!fresh.length || !store.ideas.size) return null;
-    const names = fresh.slice(0, 3).map((p) => '«' + p.title + '»').join(', ') + (fresh.length > 3 ? ' и ещё ' + (fresh.length - 3) : '');
-    // Страница в Claude ничего не пишет без действия человека, поэтому здесь одна кнопка на всё сразу:
-    // добавить новые подборки и заодно исправить старые карточки.
-    const n = countIdeas(fresh), fixes = fixesText();
-    return h('div', { class: 'notice inline' }, icon('spark', 18),
-      h('p', { text: 'В каталоге новые подборки: ' + names + '. Всего ' + nIdeas(n) + '.' +
-        (fixes ? ' Заодно в старых: ' + fixes + '. Ваши отметки сохранятся.' : '') }),
-      btn('Добавить все', () => { refreshFromPacks(); addPacks(fresh); toast('Добавлено: ' + nIdeas(n) + '.'); }, 'btn-sm btn-primary'),
-      btn('Выбрать', openCatalog, 'btn-sm btn-line'), btn('Позже', () => seePacks(), 'btn-sm btn-line'));
-  }
-  function fixesText() {   // «96 карточек дополнено или исправлено, 5 снято»; пустая строка, когда исправлять нечего
-    const list = packUpdates();
-    const gone = list.filter((u) => u.gone).length;
-    const n = list.length - gone;
-    const parts = [];
-    if (n) parts.push(n + ' ' + plural(n, 'карточка дополнена или исправлена', 'карточки дополнены или исправлены', 'карточек дополнено или исправлено'));
-    if (gone) parts.push(gone + ' ' + plural(gone, 'снята', 'сняты', 'снято'));
-    return parts.join(', ');
-  }
-
-  function updatesNote() {
-    if (store.mode !== 'cloud' || !packs.length) return null;
-    const fixes = fixesText();
-    if (!fixes) return null;
-    return h('div', { class: 'notice inline' }, icon('spark', 18),
-      h('p', { text: 'В готовых подборках есть исправления: ' + fixes + '. Ваши отметки сохранятся.' }),
-      btn('Обновить', () => { const k = refreshFromPacks(); toast('Обновлено карточек: ' + k + '.'); }, 'btn-sm btn-primary'));
-  }
-
   /* ───────── установка на устройство (только самостоятельная версия, не страница внутри Claude) ───────── */
   const HINT_KEY = 'sut.hint.install';
   // установить можно только сборку из site/: у неё в <head> есть ссылка на манифест
@@ -2654,14 +2688,14 @@ button { cursor: pointer; }
             h('p', { class: 'eyebrow', text: cap(new Date().toLocaleDateString('ru-RU', { weekday: 'long', day: 'numeric', month: 'long' })) }),
             h('h1', { text: 'Сегодня' })),
           s.current ? h('span', { class: 'pill', title: 'Дней подряд с чтением' }, icon('flame', 16), nDays(s.current)) : null),
-        installNote() || packsNote() || updatesNote() || demoNote(),   // не больше одной подсказки за раз
+        installNote() || demoNote(),   // не больше одной подсказки за раз
         store.ideas.size ? [deckHero(), weekBlock(s), stashBlock(), recentBlock()] : emptyLibrary());
     }
     return { el: el, update: update };
   }
 
   /* ───────── экран «Библиотека» ───────── */
-  const lib = { tab: 'ideas', q: '', filter: 'all', sort: 'new', limit: 40, fresh: [] };
+  const lib = { tab: 'ideas', q: '', filter: 'all', sort: 'new', limit: 40 };
   function filterIdeas() {
     const f = lib.filter;
     let list = derived().all;
@@ -2730,7 +2764,7 @@ button { cursor: pointer; }
         const avail = availablePacks();
         const groups = bySection(sts);
         const sig = 's' + groups.map((g) => g[0] + ':' + g[1].map((s) => { const l = ideasOf(s.id); return s.id + s.title + s.color + l.length + '/' + l.filter((i) => i.seen).length; }).join('|')).join('~') +
-          '~' + avail.map((p) => p.id + (lib.fresh.includes(p.id) ? '*' : '')).join(',');
+          '~' + avail.map((p) => p.id).join(',');
         if (sig === lastSig) return;
         lastSig = sig;
         const add = () => h('button', { class: 'stash new', type: 'button', onclick: () => openStashForm() }, icon('plus', 20), 'Новая коллекция');
@@ -2744,7 +2778,7 @@ button { cursor: pointer; }
           h('div', { class: 'block-head' }, h('h2', { text: 'Каталог' }),
             avail.length > 1 ? h('button', { class: 'linkbtn', type: 'button', onclick: () => { const n = countIdeas(avail); addPacks(avail); toast('Добавлено: ' + nIdeas(n) + '.'); } }, 'Добавить все') : null),
           h('p', { class: 'hint', text: 'Готовые подборки, которых у вас пока нет. Берите то, что любопытно: идеи начнут попадать в подборку дня.' }),
-          h('div', { class: 'list' }, avail.map((p) => packRow(p, lib.fresh.includes(p.id))))) : null);
+          h('div', { class: 'list' }, avail.map(packRow))) : null);
       }
     }
     return { el: el, update: update };
@@ -2940,8 +2974,9 @@ button { cursor: pointer; }
     const cl = window.claude && typeof window.claude.use === 'function' ? window.claude : null;
     env.hosted = !!cl;
     // каталог подборок: в локальной копии встроен в страницу, у страницы в Claude и у устанавливаемой версии лежит рядом файлом
-    if (Array.isArray(window.SUT_PACKS)) packs = cleanPacks(window.SUT_PACKS);
-    else loadCatalog();
+    let catalog = null;
+    if (Array.isArray(window.SUT_PACKS)) usePacks(cleanPacks(window.SUT_PACKS));
+    else catalog = loadCatalog();
     let db = null, owner = false;
     if (cl) {
       const use = (name) => Promise.resolve().then(() => cl.use(name)).catch(() => null);
@@ -2963,11 +2998,13 @@ button { cursor: pointer; }
       }
     }
     await adapter.start();
+    if (store.mode === 'cloud') await Promise.race([catalog, sleep(4000)]);   // лента должна открыться уже с новыми карточками
     subs.add(onChange);
     onChange();
     setupInstall();
     if (navHash === 'add') { go('today'); openAdd({ tab: 'one' }); }   // ярлык «Новая идея» на значке приложения
     else maybeAutoOpen();
+    announceNew();
     if (window.matchMedia) {
       const scheme = window.matchMedia('(prefers-color-scheme: dark)');
       if (scheme.addEventListener) scheme.addEventListener('change', applyTheme);
