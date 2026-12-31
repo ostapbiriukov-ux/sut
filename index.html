@@ -1439,7 +1439,6 @@ button { cursor: pointer; }
   function addPack(p, t) {
     const st = normStash({ title: p.title, note: p.note, color: p.color, createdAt: t, updatedAt: t, demo: true }, p.id);
     store.stashes.set(st.id, st);
-    adapter.set('stashes', st.id, st);
     p.ideas.forEach((it, k) => {
       const old = store.ideas.get(it.id);   // идея могла остаться от удалённой коллекции: её отметки сохраняем
       const keep = old ? { fav: old.fav, skip: old.skip, seen: old.seen, seenAt: old.seenAt } : null;
@@ -1447,6 +1446,9 @@ button { cursor: pointer; }
       store.ideas.set(idea.id, idea);
       adapter.set('ideas', idea.id, idea);
     });
+    // Коллекция записывается последней: если страницу закроют на середине, подборка снова будет предложена целиком,
+    // а не останется в картотеке с пропавшими карточками.
+    adapter.set('stashes', st.id, st);
   }
   function addPacks(list, base) {
     const t = base || Date.now();
@@ -2481,9 +2483,14 @@ button { cursor: pointer; }
     const fresh = newPacks();
     if (!fresh.length || !store.ideas.size) return null;
     const names = fresh.slice(0, 3).map((p) => '«' + p.title + '»').join(', ') + (fresh.length > 3 ? ' и ещё ' + (fresh.length - 3) : '');
+    // Страница в Claude ничего не пишет без действия человека, поэтому здесь одна кнопка на всё сразу:
+    // добавить новые подборки и заодно исправить старые карточки.
+    const n = countIdeas(fresh), fixes = packUpdates().length;
     return h('div', { class: 'notice inline' }, icon('spark', 18),
-      h('p', { text: 'В каталоге новые подборки: ' + names + '.' }),
-      btn('Посмотреть', openCatalog, 'btn-sm btn-primary'), btn('Позже', seePacks, 'btn-sm btn-line'));
+      h('p', { text: 'В каталоге новые подборки: ' + names + '. Всего ' + nIdeas(n) + '.' +
+        (fixes ? ' Заодно обновятся старые карточки (' + fixes + '), ваши отметки сохранятся.' : '') }),
+      btn('Добавить все', () => { refreshFromPacks(); addPacks(fresh); toast('Добавлено: ' + nIdeas(n) + '.'); }, 'btn-sm btn-primary'),
+      btn('Выбрать', openCatalog, 'btn-sm btn-line'), btn('Позже', seePacks, 'btn-sm btn-line'));
   }
 
   function updatesNote() {
